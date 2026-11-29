@@ -29,6 +29,7 @@ import {
 import type { Result } from '../components/ReportPanel';
 import type { LatLng } from '../core/geo';
 import { getIdentity, newMessageId } from '../core/identity';
+import { commitOf, revealFor } from '../core/proof';
 import {
   applyTopology,
   buildTree,
@@ -159,6 +160,7 @@ export function useMesh(enabled: boolean) {
   const connectChain = useRef<Promise<void>>(Promise.resolve());
   const book = useRef<Book>(createBook()); // 받은(그리고 내가 보낸) 요청 목록
   const ownerRef = useRef<string | null>(null); // 이 기기의 영구 ID (요청 소유자 표시)
+  const secretRef = useRef<string | null>(null); // 이 기기만 아는 비밀 키 (취소·해결 증명 계산용, 밖으로 보내지 않음)
   const parseFails = useRef(0);
   const maxPacket = useRef(0);
 
@@ -207,6 +209,7 @@ export function useMesh(enabled: boolean) {
   useEffect(() => {
     getIdentity().then(id => {
       ownerRef.current = id.ownerId;
+      secretRef.current = id.secretKey;
     });
   }, []);
 
@@ -326,16 +329,16 @@ export function useMesh(enabled: boolean) {
       const now = Date.now();
       const all = Array.from(book.current.items.values());
       const active = all
-        .filter(r => !r.resolved && now - r.at <= REPORT_TTL_MS)
+        .filter(r => !r.resolved && r.proof && now - r.at <= REPORT_TTL_MS)
         .sort((a, b) => Number(b.mine) - Number(a.mine) || b.at - a.at)
         .slice(0, SYNC_MAX_REPORTS);
       const done = all
-        .filter(r => r.resolved && r.owner)
+        .filter(r => r.resolved && r.owner && r.reveal)
         .sort((a, b) => b.at - a.at)
         .slice(0, SYNC_MAX_RESOLVES);
       const out: Wire[] = [
-        ...active.map(r => encodeReport(r, myId, r.owner ?? owner, 1)),
-        ...done.map(r => encodeResolve(`x${r.id}`, myId, r.owner as string, 1, r.id)),
+        ...active.map(r => encodeReport({ ...r, proof: r.proof as string }, myId, r.owner ?? owner, 1)),
+        ...done.map(r => encodeResolve(`x${r.id}`, myId, r.owner as string, 1, r.id, r.reveal as string)),
       ];
       for (const w of out) {
         if (!aliveRef.current || !peers.current.has(link)) {
@@ -396,7 +399,9 @@ export function useMesh(enabled: boolean) {
         }
         refreshView();
         if (parsed.h > 0) {
-          broadcast({ ...parsed, h: parsed.h - 1 }, true);
+          // 받은 객체를 그대로 펼치지 않고 필요한 필드만 다시 만든다 (모르는 필드가 섞여 중계되지 않게)
+          const relay: Topo = { f: parsed.f, h: parsed.h - 1, g: 1, s: parsed.s, n: neighbors };
+          broadcast(relay, true);
         }
         return;
       }
@@ -416,17 +421,19 @@ export function useMesh(enabled: boolean) {
         }
         syncReports();
         if (hops > 0) {
-          broadcast({ ...(parsed as WireReport), h: hops - 1 });
+          const r = decoded.report;
+          broadcast(encodeReport({ ...r, proof: r.proof as string }, parsed.f, r.owner as string, hops - 1));
         }
         return;
       }
 
       // 취소·해결: 요청을 만든 기기의 ID와 같을 때만 반영. 다른 기기의 것이면 무시하고 중계도 하지 않는다
-      const key = `${parsed.i}.${decoded.owner}`;
+      // reveal 까지 키에 넣는다: 위조된 메시지가 같은 id로 먼저 와도 진짜 메시지가 막히지 않게
+      const key = `${parsed.i}.${decoded.owner}.${decoded.reveal}`;
       if (seen.current.has(key)) {
         return;
       }
-      if (bookResolve(book.current, decoded.target, decoded.owner, Date.now()) === 'forbidden') {
+      if (bookResolve(book.current, decoded.target, decoded.owner, decoded.reveal, Date.now()) === 'forbidden') {
         return;
       }
       seen.current.add(key);
@@ -438,7 +445,9 @@ export function useMesh(enabled: boolean) {
       }
       syncReports();
       if (hops > 0) {
-        broadcast({ ...(parsed as WireResolve), h: hops - 1 });
+        broadcast(
+          encodeResolve(parsed.i, parsed.f, decoded.owner, hops - 1, decoded.target, decoded.reveal),
+        );
       }
     },
     [broadcast, log, markDirect, myId, refreshView, syncReports],
@@ -700,7 +709,8 @@ export function useMesh(enabled: boolean) {
   const submit = useCallback(
     async (d: Draft): Promise<Result> => {
       const owner = ownerRef.current;
-      if (!owner) {
+      const secret = secretRef.current;
+      if (!owner || !secret) {
         return { error: '준비 중입니다. 잠시 후 다시 시도해 주세요.' };
       }
       const activeMine = bookActive(book.current, Date.now()).filter(r => r.mine).length;
@@ -715,8 +725,10 @@ export function useMesh(enabled: boolean) {
       if (!d.pos) {
         setPos(here);
       }
+      const id = newMessageId();
+      const proof = commitOf(revealFor(secret, id));
       const report: Report = {
-        id: newMessageId(),
+        id,
         kind: d.kind,
         sub: d.sub,
         count: d.kind === 'sos' ? d.count : undefined,
@@ -726,13 +738,14 @@ export function useMesh(enabled: boolean) {
         note: d.note || undefined,
         at: Date.now(),
         owner,
+        proof,
         mine: true,
         resolved: false,
         via: 'ble',
       };
       bookAdd(book.current, report);
       syncReports();
-      broadcast(encodeReport(report, myId, owner, MAX_HOPS));
+      broadcast(encodeReport({ ...report, proof }, myId, owner, MAX_HOPS));
       const info =
         here.ageMin > 0
           ? `${here.ageMin}분 전에 확인한 위치로 보냈습니다. (새 위치를 얻지 못함)`
@@ -750,14 +763,18 @@ export function useMesh(enabled: boolean) {
   const resolve = useCallback(
     async (r: Report): Promise<Result> => {
       const owner = ownerRef.current;
-      if (!owner || r.owner !== owner) {
+      const secret = secretRef.current;
+      if (!owner || !secret || r.owner !== owner) {
         return { error: '내가 보낸 요청만 취소·해결할 수 있습니다.' };
       }
-      bookResolve(book.current, r.id, owner, Date.now());
+      const reveal = revealFor(secret, r.id);
+      if (bookResolve(book.current, r.id, owner, reveal, Date.now()) === 'forbidden') {
+        return { error: '이 기기에서 만든 요청이 아니라 취소·해결할 수 없습니다.' };
+      }
       const msgId = `x${r.id}`;
-      seen.current.add(`${msgId}.${owner}`);
+      seen.current.add(`${msgId}.${owner}.${reveal}`);
       syncReports();
-      broadcast(encodeResolve(msgId, myId, owner, MAX_HOPS, r.id));
+      broadcast(encodeResolve(msgId, myId, owner, MAX_HOPS, r.id, reveal));
       return {};
     },
     [broadcast, myId, syncReports],

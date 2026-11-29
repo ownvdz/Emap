@@ -93,15 +93,33 @@ android {
             keyAlias 'androiddebugkey'
             keyPassword 'android'
         }
+        // 배포용 서명 키. 키 파일과 비밀번호는 레포에 넣지 말고 ~/.gradle/gradle.properties 에 둔다:
+        //   EMAP_UPLOAD_STORE_FILE=/절대/경로/emap-upload.keystore
+        //   EMAP_UPLOAD_STORE_PASSWORD=...
+        //   EMAP_UPLOAD_KEY_ALIAS=emap-upload
+        //   EMAP_UPLOAD_KEY_PASSWORD=...
+        if (project.hasProperty('EMAP_UPLOAD_STORE_FILE')) {
+            release {
+                storeFile file(EMAP_UPLOAD_STORE_FILE)
+                storePassword EMAP_UPLOAD_STORE_PASSWORD
+                keyAlias EMAP_UPLOAD_KEY_ALIAS
+                keyPassword EMAP_UPLOAD_KEY_PASSWORD
+            }
+        }
     }
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
         }
         release {
-            // Caution! In production, you need to generate your own keystore file.
-            // see https://reactnative.dev/docs/signed-apk-android.
-            signingConfig signingConfigs.debug
+            // 배포용 키가 설정돼 있으면 그것으로, 없으면 (내부 테스트용으로만) 공개된 디버그 키로 서명한다.
+            // 디버그 키는 누구나 갖고 있으므로 그 키로 서명한 APK는 스토어·외부 배포에 쓰면 안 된다.
+            if (project.hasProperty('EMAP_UPLOAD_STORE_FILE')) {
+                signingConfig signingConfigs.release
+            } else {
+                logger.warn('[emap] EMAP_UPLOAD_STORE_FILE이 없어 릴리스 빌드를 디버그 키로 서명합니다. 외부 배포용으로 쓰지 마세요.')
+                signingConfig signingConfigs.debug
+            }
             minifyEnabled enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }

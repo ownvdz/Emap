@@ -1,4 +1,5 @@
 // 구조 요청·위험 제보: 양식 정의, 블루투스 전송 형식, 받은 목록 관리 (React/네이티브에 의존하지 않는 순수 로직)
+import { commitOf, isCommit, isReveal } from './proof';
 
 export type ReportKind = 'sos' | 'hazard';
 
@@ -48,6 +49,8 @@ export type Report = {
   note?: string;
   at: number; // 만들어진 시각(서버 경유) 또는 처음 받은 시각(블루투스), ms
   owner?: string; // 블루투스: 보낸 기기의 영구 ID
+  proof?: string; // 블루투스: 취소·해결 증명의 commit (proof.ts)
+  reveal?: string; // 블루투스: 취소·해결될 때 공개된 reveal (다른 기기에 다시 전달할 때 필요)
   mine: boolean;
   resolved: boolean;
   via: 'net' | 'ble';
@@ -57,12 +60,14 @@ export type Report = {
 // 패킷 크기를 줄이려고 키를 한 글자로 쓴다.
 //   i 메시지 id, f 보낸 기기(실행마다 바뀌는 ID), h 남은 홉, o 요청을 만든 기기의 영구 ID
 //   k 's' 구조 요청 / 'd' 위험 제보 / 'x' 취소·해결, a 세부 종류, c 인원, y 위도×1e5, z 경도×1e5, w 위치 확인 후 경과 분, n 메모, r 취소·해결 대상 id
+//   q 취소·해결 증명 commit (요청), p 취소·해결 증명 reveal (취소·해결). commitOf(p) === q 일 때만 취소·해결을 받아들인다
 export type WireReport = {
   i: string;
   f: string;
   h: number;
   k: 's' | 'd';
   o: string;
+  q: string;
   a: string;
   c?: number;
   y?: number;
@@ -70,7 +75,7 @@ export type WireReport = {
   w?: number;
   n?: string;
 };
-export type WireResolve = { i: string; f: string; h: number; k: 'x'; o: string; r: string };
+export type WireResolve = { i: string; f: string; h: number; k: 'x'; o: string; r: string; p: string };
 
 export function utf8Length(s: string): number {
   let n = 0;
@@ -96,10 +101,10 @@ export function trimToBytes(s: string, maxBytes: number): string {
   return out;
 }
 
-type Encodable = Pick<Report, 'id' | 'kind' | 'sub' | 'count' | 'lat' | 'lng' | 'posAge' | 'note'>;
+type Encodable = Pick<Report, 'id' | 'kind' | 'sub' | 'count' | 'lat' | 'lng' | 'posAge' | 'note'> & { proof: string };
 
 export function encodeReport(r: Encodable, sender: string, owner: string, hops: number): WireReport {
-  const w: WireReport = { i: r.id, f: sender, h: hops, k: r.kind === 'sos' ? 's' : 'd', o: owner, a: r.sub };
+  const w: WireReport = { i: r.id, f: sender, h: hops, k: r.kind === 'sos' ? 's' : 'd', o: owner, q: r.proof, a: r.sub };
   if (r.kind === 'sos' && r.count !== undefined && r.count > 1) {
     w.c = Math.min(r.count, MAX_COUNT);
   }
@@ -122,13 +127,20 @@ export function encodeReport(r: Encodable, sender: string, owner: string, hops: 
   return w;
 }
 
-export function encodeResolve(id: string, sender: string, owner: string, hops: number, target: string): WireResolve {
-  return { i: id, f: sender, h: hops, k: 'x', o: owner, r: target };
+export function encodeResolve(
+  id: string,
+  sender: string,
+  owner: string,
+  hops: number,
+  target: string,
+  reveal: string,
+): WireResolve {
+  return { i: id, f: sender, h: hops, k: 'x', o: owner, r: target, p: reveal };
 }
 
 export type Decoded =
   | { type: 'report'; report: Report }
-  | { type: 'resolve'; target: string; owner: string };
+  | { type: 'resolve'; target: string; owner: string; reveal: string };
 
 const isId = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9]{1,12}$/.test(v);
 const isInt = (v: unknown, min: number, max: number): v is number =>
@@ -144,9 +156,13 @@ export function decodeWire(obj: unknown, now: number): Decoded | null {
     return null;
   }
   if (w.k === 'x') {
-    return isId(w.r) ? { type: 'resolve', target: w.r, owner: w.o } : null;
+    return isId(w.r) && isReveal(w.p) ? { type: 'resolve', target: w.r, owner: w.o, reveal: w.p } : null;
   }
   if (w.k !== 's' && w.k !== 'd') {
+    return null;
+  }
+  // 증명 commit 이 없는 요청은 받지 않는다 (누구나 취소할 수 있게 되므로)
+  if (!isCommit(w.q)) {
     return null;
   }
   const kind: ReportKind = w.k === 's' ? 'sos' : 'hazard';
@@ -192,6 +208,7 @@ export function decodeWire(obj: unknown, now: number): Decoded | null {
       note,
       at: now,
       owner: w.o,
+      proof: w.q,
       mine: false,
       resolved: false,
       via: 'ble',
@@ -203,7 +220,7 @@ export function decodeWire(obj: unknown, now: number): Decoded | null {
 // tomb: 대상 요청보다 취소·해결 메시지가 먼저 도착한 경우를 위해 기억해 둔다
 export type Book = {
   items: Map<string, Report>;
-  tomb: Map<string, { owner: string; at: number }>;
+  tomb: Map<string, { owner: string; reveal: string; at: number }>;
 };
 
 export const createBook = (): Book => ({ items: new Map(), tomb: new Map() });
@@ -214,8 +231,9 @@ export function bookAdd(book: Book, report: Report): 'added' | 'duplicate' | 're
   }
   const r: Report = { ...report };
   const t = book.tomb.get(r.id);
-  if (t && t.owner === r.owner) {
+  if (t && t.owner === r.owner && r.proof !== undefined && commitOf(t.reveal) === r.proof) {
     r.resolved = true;
+    r.reveal = t.reveal;
   }
   if (book.items.size >= MAX_BOOK) {
     // 가장 오래된 것부터 정리
@@ -233,11 +251,13 @@ export function bookAdd(book: Book, report: Report): 'added' | 'duplicate' | 're
   return r.resolved ? 'resolved' : 'added';
 }
 
-// 요청을 만든 기기(owner)만 취소·해결할 수 있다. 대상을 아직 모르면 나중에 도착할 것에 적용하려고 기억해 둔다
+// 요청을 만든 기기만 취소·해결할 수 있다: owner 가 같고, reveal 의 해시가 요청의 commit 과 맞아야 한다.
+// 대상을 아직 모르면 나중에 도착할 것에 적용하려고 기억해 둔다
 export function bookResolve(
   book: Book,
   id: string,
   owner: string,
+  reveal: string,
   now: number,
 ): 'resolved' | 'unknown' | 'forbidden' {
   const r = book.items.get(id);
@@ -248,13 +268,14 @@ export function bookResolve(
         book.tomb.delete(first);
       }
     }
-    book.tomb.set(id, { owner, at: now });
+    book.tomb.set(id, { owner, reveal, at: now });
     return 'unknown';
   }
-  if (r.owner !== owner) {
+  if (r.owner !== owner || r.proof === undefined || commitOf(reveal) !== r.proof) {
     return 'forbidden';
   }
   r.resolved = true;
+  r.reveal = reveal;
   return 'resolved';
 }
 

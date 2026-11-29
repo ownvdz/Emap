@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import express from 'express';
-import cors from 'cors';
 import { initPool, query } from './db.js';
 import { decodeEntities } from './utils/text.js';
 import { fetchAlerts, REGIONS } from './alerts.js';
@@ -11,30 +10,60 @@ import { createReport, listReports, resolveReport } from './reportsStore.js';
 
 const app = express();
 const PORT = process.env.PORT || 4000;
+// 운영 서버에서는 .env에 HOST=127.0.0.1 을 넣어 Caddy를 거쳐서만 접속되게 한다 (기본값은 개발용으로 모든 주소)
+const HOST = process.env.HOST || '0.0.0.0';
 
-app.use(cors({ origin: 'http://localhost:5173' }));
-app.use(express.json());
-
+// 앱(네이티브)만 쓰는 API라 CORS 헤더는 내보내지 않는다. 브라우저의 다른 사이트에서는 응답을 읽을 수 없음
+app.disable('x-powered-by');
 app.set('trust proxy', 'loopback'); // Caddy 뒤에서 실제 접속자 IP를 속도 제한에 쓰기 위함
 
+// 기본 보안 헤더 (JSON API용)
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    'Cache-Control': 'no-store',
+  });
+  next();
+});
+
 // 같은 IP의 요청 횟수 제한 (Caddy 뒤라 trust proxy 설정으로 실제 접속자 IP를 씀). 만료된 기록은 주기적으로 정리
+const MAX_TRACKED_IPS = 50_000; // IP를 바꿔 가며 보내도 메모리가 무한히 늘지 않게
 function makeLimiter(max, windowMs) {
   const hits = new Map(); // ip -> { count, resetAt }
-  setInterval(() => {
-    const now = Date.now();
+  const sweep = (now) => {
     for (const [ip, h] of hits) if (now > h.resetAt) hits.delete(ip);
-  }, 10 * 60_000).unref();
+  };
+  setInterval(() => sweep(Date.now()), 10 * 60_000).unref();
   return (req, res, next) => {
     const now = Date.now();
     const h = hits.get(req.ip);
     if (!h || now > h.resetAt) {
+      if (!h && hits.size >= MAX_TRACKED_IPS) {
+        sweep(now);
+        // 그래도 가득 차 있으면 가장 먼저 기록된 것부터 지운다
+        for (const ip of hits.keys()) {
+          if (hits.size < MAX_TRACKED_IPS) break;
+          hits.delete(ip);
+        }
+      }
       hits.set(req.ip, { count: 1, resetAt: now + windowMs });
       return next();
     }
-    if (++h.count > max) return res.status(429).json({ error: '요청이 너무 많습니다.' });
+    if (++h.count > max) {
+      res.set('Retry-After', String(Math.ceil((h.resetAt - now) / 1000)));
+      return res.status(429).json({ error: '요청이 너무 많습니다.' });
+    }
     next();
   };
 }
+
+// 모든 API에 공통으로 적용하는 넉넉한 한도 (DB·외부 API를 쓰는 조회가 반복 호출로 막히지 않게). 1분에 600번
+app.use('/api', makeLimiter(600, 60_000));
+// 요청 본문은 작은 JSON만 받는다 (구조 요청·토큰 등록 모두 1KB 안팎)
+app.use(express.json({ limit: '8kb' }));
 
 // 푸시 받을 기기 등록 (앱이 켜질 때마다 호출). 같은 IP에서 10분에 20번까지만 허용
 app.post('/api/push/register', makeLimiter(20, 10 * 60_000), async (req, res) => {
@@ -85,13 +114,14 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', time: new Date().toISOString() });
 });
 
-app.get('/api/db-check', async (req, res) => {
+// DB 연결 확인. 오류 내용(DB 주소·계정 정보가 섞일 수 있음)은 로그에만 남기고 응답에는 넣지 않는다
+app.get('/api/db-check', makeLimiter(10, 60_000), async (req, res) => {
   try {
-    const result = await query('SELECT SYSDATE AS NOW FROM DUAL');
-    res.json(result.rows);
+    await query('SELECT 1 FROM DUAL');
+    res.json({ db: 'ok' });
   } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: e.message });
+    console.error('db-check error:', e.message);
+    res.status(500).json({ db: 'error' });
   }
 });
 
@@ -295,10 +325,22 @@ app.get('/api/shelters/nearby', async (req, res) => {
   }
 });
 
+// 없는 주소와 처리 중 오류는 JSON으로만 답한다
+// (Express 기본 오류 화면은 NODE_ENV가 production이 아니면 서버 파일 경로가 담긴 스택을 그대로 보여 준다)
+app.use((req, res) => {
+  res.status(404).json({ error: '없는 주소입니다.' });
+});
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) console.error('unhandled error:', err.message);
+  res.status(status).json({ error: status === 500 ? '처리하지 못했습니다.' : '잘못된 요청입니다.' });
+});
+
 initPool()
   .then(() =>
-    app.listen(PORT, () => {
-      console.log(`Server on :${PORT}`);
+    app.listen(PORT, HOST, () => {
+      console.log(`Server on ${HOST}:${PORT}`);
       startPushWorker(); // PUSH_ENABLED=1 일 때만 동작
     })
   )
