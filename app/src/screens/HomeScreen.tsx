@@ -26,8 +26,8 @@ import {
 
 type PickerKind = 'region' | 'sub' | null;
 
-// 테스트 단계 동안 위급재난 팝업 시험 버튼을 보여준다. 배포 전에는 false로 바꾸면 사라진다.
-const SHOW_TEST_BUTTONS = true;
+// 위급재난 팝업 시험 버튼. 개발(디버그) 빌드에서만 보이고, 배포용 릴리스 빌드에서는 자동으로 숨겨진다.
+const SHOW_TEST_BUTTONS = __DEV__;
 const TEST_TYPES = ['지진', '지진해일', '민방공', '폭염', '한파'];
 
 export default function HomeScreen() {
